@@ -1,8 +1,6 @@
 import { MessageFormat } from 'messageformat';
 import { DefaultFunctions, DraftFunctions, getLocaleDir } from 'messageformat/functions';
-
-// Polyfill
-Intl.MessageFormat ??= MessageFormat;
+import { SvelteMap } from 'svelte/reactivity';
 
 /**
  * A date/time format preset, extending `Intl.DateTimeFormatOptions` with a `locale` override that
@@ -82,6 +80,78 @@ Intl.MessageFormat ??= MessageFormat;
 
 // --- State ---
 
+/**
+ * Create a reactive record in which every key, including `toString`, `constructor` or `__proto__`
+ * (all of which can be a locale code or a message key), is an ordinary entry. It reads and writes
+ * like a plain object, but holds its entries in a `SvelteMap`: a `$state` object has a prototype,
+ * whose member names it can’t store as keys.
+ * @returns {Record<string, any>} The record.
+ */
+const createRecord = () => {
+  /** @type {SvelteMap<string | symbol, any>} */
+  const entries = new SvelteMap();
+
+  return new Proxy(Object.create(null), {
+    /**
+     * Read an entry.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @returns {any} Value.
+     */
+    get: (_target, key) => entries.get(key),
+    /**
+     * Write an entry.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @param {any} value Value.
+     * @returns {boolean} Success.
+     */
+    set: (_target, key, value) => !!entries.set(key, value),
+    /**
+     * Write an entry defined with `Object.defineProperty()`. Without this trap, the property would
+     * land on the target, which `ownKeys` doesn’t list, making `Object.keys()` throw.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @param {PropertyDescriptor} descriptor Descriptor.
+     * @returns {boolean} Success.
+     */
+    defineProperty: (_target, key, { value }) => !!entries.set(key, value),
+    /**
+     * Check for an entry with the `in` operator.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @returns {boolean} Whether the entry exists.
+     */
+    has: (_target, key) => entries.has(key),
+    /**
+     * Delete an entry.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @returns {boolean} Success.
+     */
+    deleteProperty: (_target, key) => {
+      entries.delete(key);
+
+      return true;
+    },
+    /**
+     * List the keys.
+     * @returns {(string | symbol)[]} Keys.
+     */
+    ownKeys: () => [...entries.keys()],
+    /**
+     * Describe an entry, for `Object.keys()`, `Object.hasOwn()`, etc.
+     * @param {object} _target Unused.
+     * @param {string | symbol} key Key.
+     * @returns {PropertyDescriptor | undefined} Descriptor.
+     */
+    getOwnPropertyDescriptor: (_target, key) =>
+      entries.has(key)
+        ? { configurable: true, enumerable: true, writable: true, value: entries.get(key) }
+        : undefined,
+  });
+};
+
 /** @type {string} */
 let _locale = $state('');
 /**
@@ -96,9 +166,9 @@ let requestedLocale = '';
 const locales = $state([]);
 /**
  * All registered resources.
- * @type {Record<string, Record<string, Intl.MessageFormat>>}
+ * @type {Record<string, Record<string, MessageFormat>>}
  */
-const dictionary = $state({});
+const dictionary = createRecord();
 /**
  * Whether locale messages are currently being loaded. Returns `true` after a locale is set but
  * before its messages are available.
@@ -185,7 +255,187 @@ const assertRegExp = (label, value) => {
   }
 };
 
+// --- Values ---
+
+/**
+ * Explicit bidirectional formatting characters: embeddings and overrides (U+202A–U+202E) and
+ * isolates (U+2066–U+2069). The implicit marks (U+061C, U+200E, U+200F) are not included.
+ */
+const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/g;
+/** The same characters, without the `g` flag, so `test()` keeps no state between calls. */
+const HAS_BIDI_CONTROL = new RegExp(BIDI_CONTROLS.source);
+/** `LRI`, the first of the isolate initiators: `LRI`, `RLI` and `FSI`, which are contiguous. */
+const FIRST_ISOLATE_INITIATOR = 0x2066;
+/** `FSI`, the last of the isolate initiators. */
+const LAST_ISOLATE_INITIATOR = 0x2068;
+/** `PDI`, which closes an isolate opened by any of the initiators. */
+const POP_DIRECTIONAL_ISOLATE = 0x2069;
+
+/**
+ * Every name a plain object inherits, such as `constructor` and `toString`, set to `undefined`.
+ * Spreading this into an object shadows them all.
+ */
+const SHADOWED_NAMES = Object.fromEntries(
+  Object.getOwnPropertyNames(Object.prototype).map((name) => [name, undefined]),
+);
+
+/**
+ * The values of a message formatted without any. Shared, which is safe because MessageFormat only
+ * reads the values it’s given.
+ */
+const NO_VALUES = Object.freeze({ ...SHADOWED_NAMES });
+
+/**
+ * Remove the bidirectional formatting characters that could reorder the text around a value: every
+ * embedding and override control, and any isolate control without a partner, which would close the
+ * isolate MessageFormat wraps the value in or leave one open after it. Properly nested isolates,
+ * such as those in an already formatted message, are kept.
+ * @param {string} text Text.
+ * @returns {string} Text without those characters.
+ */
+const stripBidiControls = (text) => {
+  // Almost every value has none of them, and this runs for each value of every `format()` call
+  if (!HAS_BIDI_CONTROL.test(text)) return text;
+
+  /** @type {number[]} */
+  const openIsolates = [];
+  /** @type {Set<number>} */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const removed = new Set();
+
+  [...text.matchAll(BIDI_CONTROLS)].forEach(({ 0: char, index }) => {
+    // Compared as code points: Svelte warns about a string literal holding one of these characters
+    const code = char.charCodeAt(0);
+
+    if (code >= FIRST_ISOLATE_INITIATOR && code <= LAST_ISOLATE_INITIATOR) {
+      openIsolates.push(index);
+    } else if (code === POP_DIRECTIONAL_ISOLATE && openIsolates.length) {
+      openIsolates.pop();
+    } else {
+      removed.add(index);
+    }
+  });
+
+  openIsolates.forEach((index) => removed.add(index));
+
+  return removed.size
+    ? text.replace(BIDI_CONTROLS, (char, index) => (removed.has(index) ? '' : char))
+    : text;
+};
+
+/**
+ * Make a value to be interpolated safe. A string goes through {@link stripBidiControls}. A
+ * plain object is replaced with a copy without a prototype, so a message can’t read inherited
+ * members, whose properties are sanitized as they’re read. An array is copied if any item changes.
+ * Anything else is returned as is, unless its string representation carries such characters.
+ * @param {any} value Value.
+ * @param {WeakSet<any[]>} [seen] Arrays being sanitized, to stop at a circular reference.
+ * @returns {any} Sanitized value.
+ */
+const sanitizeValue = (value, seen) => {
+  if (typeof value === 'string') return stripBidiControls(value);
+
+  // `null`, `undefined`, numbers, booleans and dates cannot carry any character
+  if (
+    value === null ||
+    (typeof value !== 'object' && typeof value !== 'function' && typeof value !== 'symbol') ||
+    value instanceof Date
+  ) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    if (seen?.has(value)) return value;
+
+    // Only created for an array, so the other values cost no allocation
+    const ancestors = seen ?? new WeakSet();
+
+    ancestors.add(value);
+
+    const items = value.map((item) => sanitizeValue(item, ancestors));
+
+    ancestors.delete(value);
+
+    return items.every((item, i) => item === value[i]) ? value : items;
+  }
+
+  const prototype = typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
+
+  if (prototype === Object.prototype || prototype === null) {
+    return Object.create(null, {
+      ...Object.fromEntries(
+        Object.keys(value).map((key) => {
+          /**
+           * Read and sanitize the original property.
+           * @returns {any} Sanitized value.
+           */
+          const get = () => sanitizeValue(value[key]);
+
+          return [key, { enumerable: true, get }];
+        }),
+      ),
+      // Keep the object formattable as it was, without a readable `toString` property
+      [Symbol.toPrimitive]: {
+        /**
+         * Stringify the original object.
+         * @returns {string} Sanitized string.
+         */
+        value: () => stripBidiControls(String(value)),
+      },
+    });
+  }
+
+  let text;
+
+  try {
+    text = String(value);
+  } catch {
+    return value;
+  }
+
+  const stripped = stripBidiControls(text);
+
+  return stripped === text ? value : stripped;
+};
+
+/**
+ * Copy the values passed to a message, keeping only their own enumerable properties, sanitized with
+ * {@link sanitizeValue}. MessageFormat looks variables up with the `in` operator on a plain object,
+ * so every inherited name is shadowed with `undefined` to be reported as an unresolved variable.
+ * @param {Record<string, any>} [values] Values.
+ * @returns {Record<string, any>} The copy.
+ */
+const sanitizeValues = (values) => {
+  const keys = Object.keys(values ?? {});
+
+  if (!keys.length) return NO_VALUES;
+
+  // Spreading and assigning is several times faster than defining properties, which matters as this
+  // runs for every `format()` call. A `__proto__` key is safe, being among the shadowed names
+  const copy = /** @type {Record<string, any>} */ ({ ...SHADOWED_NAMES });
+
+  keys.forEach((key) => {
+    copy[key] = sanitizeValue(/** @type {Record<string, any>} */ (values)[key]);
+  });
+
+  return copy;
+};
+
 // --- Messages ---
+
+/** Maximum nesting level of a message map. */
+const MAX_MESSAGE_DEPTH = 20;
+
+/**
+ * Report a message that has been skipped.
+ * @param {string} localeCode Locale.
+ * @param {string} key Message key.
+ * @param {unknown} reason Why it’s skipped.
+ */
+const warnSkippedMessage = (localeCode, key, reason) => {
+  // eslint-disable-next-line no-console
+  console.warn(`[@sveltia/i18n] Skipped a message (locale: ${localeCode}, key: ${key}):`, reason);
+};
 
 /**
  * A locale tag broken down into what locale negotiation compares.
@@ -305,19 +555,24 @@ const negotiateLocale = (requested, available) => {
 
 /**
  * Recursively flatten a nested message map into dot-separated keys. `{ field: { name: 'Name' } }` →
- * `{ 'field.name': 'Name' }` Top-level keys that already contain dots are preserved as-is.
+ * `{ 'field.name': 'Name' }` Top-level keys that already contain dots are preserved as-is. Maps
+ * nested deeper than {@link MAX_MESSAGE_DEPTH} levels are skipped.
  * @param {Record<string, any>} map Nested or flat message map to flatten.
+ * @param {string} localeCode Locale, for the warning on a skipped map.
  * @param {string} [prefix] Key prefix for recursive calls.
+ * @param {number} [depth] Nesting level of `map`.
  * @returns {Record<string, string>} Flat map with dot-separated keys.
  */
-const flattenMessages = (map, prefix = '') =>
+const flattenMessages = (map, localeCode, prefix = '', depth = 1) =>
   Object.entries(map).reduce((acc, [key, value]) => {
     const flatKey = prefix ? `${prefix}.${key}` : key;
 
-    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-      Object.assign(acc, flattenMessages(value, flatKey));
-    } else {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       acc[flatKey] = value;
+    } else if (depth < MAX_MESSAGE_DEPTH) {
+      Object.assign(acc, flattenMessages(value, localeCode, flatKey, depth + 1));
+    } else {
+      warnSkippedMessage(localeCode, flatKey, 'nested too deeply');
     }
 
     return acc;
@@ -338,18 +593,23 @@ const registerLocaleCode = (localeCode) => {
 /**
  * Resolve a requested locale against the registered locales, falling back to `fallbackLocale` when
  * no registered locale matches (only when it actually resolved to a registered locale; otherwise
- * the original value is kept).
+ * the original value is kept). A tag that is not well-formed is also replaced with the fallback
+ * locale, even before it’s registered; it’s only kept when there is no well-formed fallback.
  * @param {string} value Requested locale.
  * @returns {string} Locale to activate.
  */
 const resolveLocale = (value) => {
-  if (!value || !locales.length) return value;
+  if (!value) return value;
 
-  const resolved = negotiateLocale(value, locales);
+  let resolved = locales.length ? negotiateLocale(value, locales) : value;
 
-  return !locales.includes(resolved) && _resolvedFallback && locales.includes(_resolvedFallback)
-    ? _resolvedFallback
-    : resolved;
+  if (!locales.includes(resolved) && _resolvedFallback && locales.includes(_resolvedFallback)) {
+    resolved = _resolvedFallback;
+  }
+
+  return parseLocaleTag(resolved) || !parseLocaleTag(_resolvedFallback)
+    ? resolved
+    : _resolvedFallback;
 };
 
 /**
@@ -369,8 +629,10 @@ const renegotiateActiveLocale = () => {
  * dot-separated keys (`field.name`). Multiple dicts can be passed and are merged in order, matching
  * svelte-i18n’s `addMessages(locale, ...dicts)` signature.
  * @param {string} localeCode Locale.
- * @param {...Record<string, any>} maps One or more message maps (flat or nested).
+ * @param {...Record<string, any>} maps One or more message maps (flat or nested). A message that
+ * fails to compile is skipped with a warning.
  * @throws {TypeError} If `localeCode` is not a non-empty string or any map is not a plain object.
+ * @throws {RangeError} If `localeCode` is not a well-formed locale tag.
  * @see https://messageformat.github.io/modules/messageformat.html
  */
 const addMessages = (localeCode, ...maps) => {
@@ -384,8 +646,13 @@ const addMessages = (localeCode, ...maps) => {
     }
   });
 
+  // Messages can’t be compiled for such a locale, so don’t report each of them
+  if (!parseLocaleTag(localeCode) && maps.some((map) => Object.keys(map).length)) {
+    throw new RangeError(`addMessages: invalid locale code ${JSON.stringify(localeCode)}`);
+  }
+
   registerLocaleCode(localeCode);
-  dictionary[localeCode] ??= {};
+  dictionary[localeCode] ??= createRecord();
 
   const messages = dictionary[localeCode];
   // Custom functions come last so they can replace a built-in of the same name. Resolved once per
@@ -394,8 +661,12 @@ const addMessages = (localeCode, ...maps) => {
   const functions = { ...MESSAGE_FUNCTIONS, ...customFunctions };
 
   maps.forEach((map) => {
-    Object.entries(flattenMessages(map)).forEach(([key, value]) => {
-      messages[key] = new Intl.MessageFormat(localeCode, String(value), { functions });
+    Object.entries(flattenMessages(map, localeCode)).forEach(([key, value]) => {
+      try {
+        messages[key] = new MessageFormat(localeCode, String(value), { functions });
+      } catch (error) {
+        warnSkippedMessage(localeCode, key, error);
+      }
     });
   });
 
@@ -430,31 +701,45 @@ const waitLocale = (localeCode = _locale) => {
   if (!promise) {
     const loader = loaderQueue.get(localeCode);
 
+    /**
+     * Forget the failed attempt, so the next call retries.
+     * @returns {Promise<void> | undefined} The fallback locale’s loading, if it takes over.
+     */
+    const handleFailure = () => {
+      loaderPromises.delete(localeCode);
+
+      // If the failed `locale` is still the active one and has no `dictionary` entry, fall back so
+      // that `isLoading()` does not remain `true` forever. Going through `locale.set()` also
+      // triggers the fallback locale’s own loader and updates `<html lang>`.
+      if (
+        _locale === localeCode &&
+        !dictionary[localeCode] &&
+        _resolvedFallback &&
+        _resolvedFallback !== localeCode
+      ) {
+        // eslint-disable-next-line no-use-before-define
+        return locale.set(_resolvedFallback);
+      }
+
+      return undefined;
+    };
+
     promise = loader
-      ? Promise.resolve(loader()).then(
-          (map) => {
-            addMessages(localeCode, map);
-          },
-          () => {
-            loaderPromises.delete(localeCode);
+      ? new Promise((resolve) => {
+          // A loader that throws synchronously rejects this promise, like an async one
+          resolve(loader());
+        }).then((map) => {
+          try {
+            addMessages(localeCode, /** @type {Record<string, string>} */ (map));
+          } catch (error) {
+            // eslint-disable-next-line no-console
+            console.warn(`[@sveltia/i18n] Failed to add messages (locale: ${localeCode}):`, error);
 
-            // If the failed `locale` is still the active one and has no `dictionary` entry, fall
-            // back so that `isLoading()` does not remain `true` forever. Going through
-            // `locale.set()` also triggers the fallback locale’s own loader and updates
-            // `<html lang>`.
-            if (
-              _locale === localeCode &&
-              !dictionary[localeCode] &&
-              _resolvedFallback &&
-              _resolvedFallback !== localeCode
-            ) {
-              // eslint-disable-next-line no-use-before-define
-              return locale.set(_resolvedFallback);
-            }
+            return handleFailure();
+          }
 
-            return undefined;
-          },
-        )
+          return undefined;
+        }, handleFailure)
       : Promise.resolve();
 
     loaderPromises.set(localeCode, promise);
@@ -702,7 +987,7 @@ const init = (args) => {
  * `constructor` or `toString` is not resolved to an `Object.prototype` member.
  * @param {string} localeCode Locale.
  * @param {string} key Message key.
- * @returns {Intl.MessageFormat | undefined} The message, or `undefined` if not found.
+ * @returns {MessageFormat | undefined} The message, or `undefined` if not found.
  */
 const getMessage = (localeCode, key) => {
   const messages = dictionary[localeCode];
@@ -756,7 +1041,7 @@ const format = (
   // Stop at the first locale that has the message, so the fallback dictionary is read (and tracked
   // as a reactive dependency) only when needed
   const message = lookupLocales.reduce(
-    (/** @type {Intl.MessageFormat | undefined} */ found, code) => found ?? getMessage(code, key),
+    (/** @type {MessageFormat | undefined} */ found, code) => found ?? getMessage(code, key),
     undefined,
   );
 
@@ -766,7 +1051,7 @@ const format = (
   let result;
 
   try {
-    result = message?.format(values);
+    result = message?.format(sanitizeValues(values));
   } finally {
     messageFormats = undefined;
   }
@@ -795,16 +1080,18 @@ const json = (prefix, { locale: localeOverride } = {}) => {
   assertNonEmptyString('json: prefix', prefix);
 
   const pfx = `${prefix}.`;
-  const result = /** @type {Record<string, string>} */ ({});
+  /** @type {Map<string, string>} */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const result = new Map();
 
   /**
    * Format every message under the prefix into `result`, keyed by the suffix.
-   * @param {Record<string, Intl.MessageFormat>} messages Messages for one locale.
+   * @param {Record<string, MessageFormat>} messages Messages for one locale.
    */
   const collect = (messages) => {
     Object.entries(messages).forEach(([key, mf]) => {
       if (key.startsWith(pfx)) {
-        result[key.slice(pfx.length)] = mf.format({});
+        result.set(key.slice(pfx.length), mf.format(NO_VALUES));
       }
     });
   };
@@ -814,7 +1101,8 @@ const json = (prefix, { locale: localeOverride } = {}) => {
     .reverse()
     .forEach((code) => collect(dictionary[code] ?? {}));
 
-  return Object.keys(result).length ? result : undefined;
+  // Unlike assigning properties, this also works for a `__proto__` suffix
+  return result.size ? Object.fromEntries(result) : undefined;
 };
 
 // --- Date, time & number ---
@@ -932,6 +1220,23 @@ const overrideMessageValue = (mv, formatter, presetLocale) => {
 };
 
 /**
+ * Whether a locale can be passed to an `Intl` formatter without throwing a `RangeError`.
+ * @param {string | undefined} value Locale tag.
+ * @returns {boolean} `true` if it’s given and well-formed.
+ */
+const isValidLocale = (value) => {
+  if (!value) return false;
+
+  try {
+    Intl.getCanonicalLocales(value);
+
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
  * Wrap an MF2 function so a preset selected for the current {@link format} call replaces the
  * options it resolved.
  * @param {any} fn The MF2 function to wrap.
@@ -956,11 +1261,12 @@ const wrapMessageFunction =
     if (!preset) return mv;
 
     const { locale: presetLocale, ...rest } = preset;
+    const validPresetLocale = isValidLocale(presetLocale) ? presetLocale : undefined;
 
     return overrideMessageValue(
       mv,
-      new /** @type {any} */ (Formatter)(presetLocale ?? ctx.locales, rest),
-      presetLocale,
+      new /** @type {any} */ (Formatter)(validPresetLocale ?? ctx.locales, rest),
+      validPresetLocale,
     );
   };
 
@@ -969,6 +1275,7 @@ const wrapMessageFunction =
  * `DraftFunctions` does not define them, and the `functions` option is layered over the defaults,
  * so wrapping the wrong source would shadow them with `undefined`. `:integer` looks up the
  * `number` presets, like `Intl.MessageFormat` itself.
+ * @type {Record<string, any>}
  */
 const MESSAGE_FUNCTIONS = {
   ...DraftFunctions,
@@ -977,6 +1284,20 @@ const MESSAGE_FUNCTIONS = {
   datetime: wrapMessageFunction(DraftFunctions.datetime, 'datetime', Intl.DateTimeFormat),
   number: wrapMessageFunction(DefaultFunctions.number, 'number', Intl.NumberFormat),
   integer: wrapMessageFunction(DefaultFunctions.integer, 'number', Intl.NumberFormat),
+  /**
+   * `:string`, also used for a bare `{$variable}` holding a string. Values passed to `format()` are
+   * already sanitized; this covers strings read from the properties of a class instance.
+   * @param {any} ctx MF2 function context.
+   * @param {any} options Options of the expression.
+   * @param {unknown} operand The value.
+   * @returns {any} The message value.
+   */
+  string: (/** @type {any} */ ctx, /** @type {any} */ options, /** @type {unknown} */ operand) =>
+    DefaultFunctions.string(
+      ctx,
+      options,
+      operand === undefined ? operand : stripBidiControls(String(operand)),
+    ),
 };
 
 /**
@@ -991,8 +1312,9 @@ const MESSAGE_FUNCTIONS = {
 const formatStandaloneValue = (Formatter, kind, value, options) => {
   const { locale: loc, format: fmt, ...rest } = options;
   const { locale: presetLocale, ...named } = getCallPreset(kind, fmt);
-  // An empty `_locale` (none set yet) is not a valid tag; use the runtime default instead
-  const localeCode = loc ?? presetLocale ?? (_locale || undefined);
+  // An invalid tag is skipped, as is an empty `_locale` (none set yet). With none left, `Intl` uses
+  // the runtime default
+  const localeCode = [loc, presetLocale, _locale].find(isValidLocale);
 
   return new /** @type {any} */ (Formatter)(localeCode, { ...named, ...rest }).format(value);
 };

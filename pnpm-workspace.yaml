@@ -4,6 +4,10 @@ allowBuilds:
   svelte-preprocess: true
   unrs-resolver: false
 
+overrides:
+  # `htmlparser2` 9 depends on a `domutils` version with known vulnerabilities
+  postcss-html>htmlparser2: ^12.0.0
+
 auditConfig:
   ignoreGhsas:
     # minimatch: dev dependencies only; no patch available for older versions

@@ -1,4 +1,4 @@
-/* eslint-disable jsdoc/require-jsdoc */
+/* eslint-disable jsdoc/require-jsdoc, max-classes-per-file */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -2166,5 +2166,304 @@ describe('reactive exports', () => {
     addMessages('en', { hi: 'Hi' });
     expect(dictionary.en).toBeDefined();
     expect(typeof dictionary.en.hi.format).toBe('function');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hardening
+// ---------------------------------------------------------------------------
+
+describe('bidi controls in interpolated values', () => {
+  const FSI = '\u2068';
+  const PDI = '\u2069';
+  const controls = '\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069';
+
+  beforeEach(() => {
+    addMessages('en-US', {
+      delete: 'Delete {$name}?',
+      string: 'Delete {$name :string}?',
+      dotted: 'Delete {$file.name}?',
+      input: '.input {$name :string} {{Delete {$name}?}}',
+      local: '.local $n = {$name} {{Delete {$n}?}}',
+      select: '.input {$kind :string} .match $kind a {{A}} * {{other}}',
+      wrap: '{$name :wrap}',
+    });
+    locale.set('en-US');
+  });
+
+  it('cannot close the isolate early', () => {
+    expect(_('delete', { values: { name: 'x\u2069\u202Egpj.exe' } })).toBe(
+      `Delete ${FSI}xgpj.exe${PDI}?`,
+    );
+  });
+
+  it('removes every embedding, override and unpaired isolate control on every path', () => {
+    const name = 'a\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068b\u2069\u2069\u2069\u2069';
+    // The three well-nested pairs stay; the last PDI has no initiator
+    const safe = 'a\u2066\u2067\u2068b\u2069\u2069\u2069';
+
+    class File {
+      name = name;
+    }
+
+    ['delete', 'string', 'input', 'local'].forEach((key) => {
+      expect(_(key, { values: { name } })).toBe(`Delete ${FSI}${safe}${PDI}?`);
+    });
+    [{ name }, new File()].forEach((file) => {
+      expect(_('dotted', { values: { file } })).toBe(`Delete ${FSI}${safe}${PDI}?`);
+    });
+  });
+
+  it('sanitizes values that are not strings', () => {
+    const name = `a${controls}b`;
+    const circular = /** @type {any[]} */ ([name]);
+
+    circular.push(circular);
+
+    [
+      // eslint-disable-next-line no-new-wrappers
+      new String(name),
+      [name],
+      Symbol(name),
+      { toString: () => name },
+      new (class {
+        toString = () => name;
+      })(),
+    ].forEach((value) => {
+      expect(_('delete', { values: { name: value } })).not.toContain('\u202E');
+    });
+    expect(_('delete', { values: { name: circular } })).toContain('Delete');
+  });
+
+  it('sanitizes the operand of a custom function', () => {
+    registerMessageFunction('wrap', (_ctx, _options, operand) => ({
+      type: 'string',
+      toString: () => `<${operand}>`,
+    }));
+    addMessages('en-US', { custom: '{$name :wrap}' });
+
+    expect(stripBidi(_('custom', { values: { name: 'a\u202Eb' } }))).toBe('<ab>');
+  });
+
+  it('keeps a formatted message passed as a value byte for byte', () => {
+    addMessages('en-US', { greet: 'Hi {$name}, {$n :number} new', outer: '{$inner}' });
+
+    const inner = _('greet', { values: { name: 'שלום', n: 3 } });
+    const once = _('outer', { values: { inner } });
+
+    expect(inner).toContain(FSI);
+    expect(once).toBe(`${FSI}${inner}${PDI}`);
+    expect(_('outer', { values: { inner: once } })).toBe(`${FSI}${once}${PDI}`);
+  });
+
+  it.each([
+    ['an unmatched PDI', 'a\u2069b', 'ab'],
+    ['an unmatched initiator', 'a\u2067b', 'ab'],
+    ['a PDI before its initiator', '\u2069a\u2066', 'a'],
+    ['an unclosed outer isolate', '\u2066a\u2067b\u2069c', 'a\u2067b\u2069c'],
+    ['a stray PDI between pairs', '\u2066a\u2069\u2069\u2067b\u2069', '\u2066a\u2069\u2067b\u2069'],
+    ['an override interleaved with a pair', '\u2066\u202Ea\u2069\u202C', '\u2066a\u2069'],
+    [
+      'deeply nested isolates',
+      `${'\u2068'.repeat(10000)}a${'\u2069'.repeat(10001)}`,
+      `${'\u2068'.repeat(10000)}a${'\u2069'.repeat(10000)}`,
+    ],
+    ['many unclosed initiators', `${'\u2068'.repeat(10000)}a`, 'a'],
+  ])('balances a value with %s', (_name, value, expected) => {
+    expect(_('delete', { values: { name: value } })).toBe(`Delete ${FSI}${expected}${PDI}?`);
+  });
+
+  it('keeps right-to-left text and implicit marks', () => {
+    const name = 'שלום \u200E\u200F\u061C مرحبا';
+
+    expect(_('delete', { values: { name } })).toBe(`Delete ${FSI}${name}${PDI}?`);
+  });
+
+  it('leaves other values as they were', () => {
+    const d = new Date('2026-03-15T12:00:00');
+
+    addMessages('en-US', {
+      other: '{$n} {$big} {$d :date length=short} {$b} {$o} {$a}',
+      count: '.input {$n :integer} .match $n one {{one}} * {{{$n} many}}',
+    });
+
+    const values = { n: 1234.5, big: 10n, d, b: true, o: { a: 1 }, a: [1, 'x'] };
+
+    expect(stripBidi(_('other', { values }))).toBe('1,234.5 10 3/15/2026 true [object Object] 1,x');
+    expect(_('count', { values: { n: 1 } })).toBe('one');
+    expect(stripBidi(_('count', { values: { n: 2 } }))).toBe('2 many');
+    expect(_('select', { values: { kind: 'a' } })).toBe('A');
+  });
+});
+
+describe('messages that fail to compile', () => {
+  it('skips only the broken message and reports it once', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    init({ fallbackLocale: 'en' });
+    addMessages('en', { broken: 'Fallback' });
+    addMessages('fr', { before: 'Avant', broken: 'Oops {', after: 'Après' });
+    locale.set('fr');
+
+    expect(_('before')).toBe('Avant');
+    expect(_('after')).toBe('Après');
+    expect(_('broken')).toBe('Fallback');
+    expect(_('broken')).toBe('Fallback');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('locale: fr, key: broken');
+    warn.mockRestore();
+  });
+
+  it('skips maps nested too deeply instead of overflowing the stack', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const map = /** @type {Record<string, any>} */ ({ top: 'Top' });
+    let node = map;
+
+    for (let i = 0; i < 100000; i += 1) {
+      node.a = {};
+      node = node.a;
+    }
+
+    addMessages('en', map);
+
+    expect(format('top', { locale: 'en' })).toBe('Top');
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('throws a RangeError for an invalid locale code', () => {
+    expect(() => addMessages('en_US', { a: 'A' })).toThrow(RangeError);
+    expect(locales).toEqual([]);
+  });
+});
+
+describe('loader failures', () => {
+  it('retries after the loader throws synchronously', async () => {
+    let calls = 0;
+
+    register('en', () => {
+      calls += 1;
+      if (calls === 1) throw new Error('offline');
+
+      return Promise.resolve({ a: 'A' });
+    });
+    init({ fallbackLocale: 'en', initialLocale: 'en' });
+    await waitLocale('en');
+    await waitLocale('en');
+
+    expect(calls).toBe(2);
+    expect(_('a')).toBe('A');
+  });
+
+  it('retries and falls back when the loaded map is not usable', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let calls = 0;
+
+    addMessages('en', { a: 'A' });
+    register('fr', () => {
+      calls += 1;
+
+      return Promise.resolve(/** @type {any} */ (calls === 1 ? null : { a: 'À' }));
+    });
+    init({ fallbackLocale: 'en' });
+    await locale.set('fr');
+
+    expect(locale.current).toBe('en');
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    await locale.set('fr');
+
+    expect(_('a')).toBe('À');
+    warn.mockRestore();
+  });
+});
+
+describe('names inherited from Object.prototype', () => {
+  it('treats such a locale code like any other', () => {
+    expect('toString' in dictionary).toBe(false);
+    expect(dictionary.constructor).toBeUndefined();
+
+    ['toString', 'valueOf'].forEach((code) => {
+      expect(format('x', { locale: code })).toBe('x');
+      locale.set(code);
+      expect(isLoading()).toBe(true);
+      addMessages(code, { x: 'X' });
+      expect(isLoading()).toBe(false);
+      expect(format('x', { locale: code })).toBe('X');
+    });
+
+    expect(Object.hasOwn(Object.prototype.toString, 'x')).toBe(false);
+    expect(Object.hasOwn(Object.prototype.valueOf, 'x')).toBe(false);
+  });
+
+  it('round-trips such message keys', () => {
+    const names = ['constructor', 'toString', '__proto__', 'hasOwnProperty'];
+    const map = Object.fromEntries(names.map((name) => [name, `is ${name}`]));
+    const nested = Object.fromEntries(names.map((name) => [name, `in ${name}`]));
+
+    addMessages('en', map, { group: nested });
+    locale.set('en');
+
+    names.forEach((name) => {
+      expect(_(name)).toBe(`is ${name}`);
+      expect(_(`group.${name}`)).toBe(`in ${name}`);
+      expect(Object.keys(dictionary.en)).toContain(name);
+      expect(name in dictionary.en).toBe(true);
+    });
+    expect(Object.entries(/** @type {any} */ (json('group')))).toEqual(Object.entries(nested));
+  });
+
+  it('can’t be read from the values', () => {
+    addMessages('en', {
+      constructor: '{$constructor}',
+      toString: '{$toString}',
+      proto: '{$__proto__}',
+      nested: '{$user.constructor}',
+      missing: '{$nope}',
+      own: '{$constructor} {$user.name}',
+      json: '{$constructor}',
+    });
+    locale.set('en');
+
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+
+    expect(stripBidi(_('constructor'))).toBe('{$constructor}');
+    expect(stripBidi(_('toString'))).toBe('{$toString}');
+    expect(stripBidi(_('proto'))).toBe('{$__proto__}');
+    expect(stripBidi(_('nested', { values: { user: {} } }))).toBe('{$user.constructor}');
+    expect(stripBidi(_('own', { values: { constructor: 'C', user: { name: 'N' } } }))).toBe('C N');
+    expect(stripBidi(_('proto', { values: JSON.parse('{"__proto__":"P"}') }))).toBe('P');
+    warn.mockRestore();
+  });
+});
+
+describe('invalid locale tags', () => {
+  it('never replaces a usable fallback', () => {
+    init({ fallbackLocale: 'en' });
+    locale.set('en_US!');
+    expect(locale.current).toBe('en');
+    addMessages('en', { a: 'A' });
+    locale.set('!!!');
+    expect(locale.current).toBe('en');
+  });
+
+  it('is ignored by the standalone formatters', () => {
+    locale.set('en_US');
+
+    const d = new Date('2026-03-15T12:00:00');
+
+    expect(() => number(1, { locale: '!!' })).not.toThrow();
+    expect(() => date(d)).not.toThrow();
+    expect(() => time(d, { locale: '' })).not.toThrow();
+    locale.set('de');
+    expect(number(1.5, { locale: '!!' })).toBe('1,5');
+  });
+
+  it('is ignored in a preset used by a message', () => {
+    init({ fallbackLocale: 'de', formats: { number: { _default: { locale: '!!' } } } });
+    addMessages('de', { n: '{$n :number}' });
+    locale.set('de');
+
+    expect(stripBidi(_('n', { values: { n: 1.5 } }))).toBe('1,5');
   });
 });

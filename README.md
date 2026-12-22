@@ -50,6 +50,7 @@ An internationalization (i18n) library for Svelte applications. Heavily inspired
   - [Number formatting](#number-formatting)
   - [Date and time](#date-and-time)
   - [Built-in MF2 functions](#built-in-mf2-functions)
+- [Security](#security)
 - [Compatibility with svelte-i18n](#svelte-i18n-compatibility)
   - [Functions](#functions)
   - [Key differences](#key-differences)
@@ -208,7 +209,7 @@ await locale.set('fr'); // switch to French, triggers any registered loader, upd
 
 `locale.set(value)` returns a `Promise<void>` that resolves once any loader registered for the new locale has finished loading. It also keeps `document.documentElement.lang` and `document.documentElement.dir` (`ltr`/`rtl`) in sync automatically.
 
-**Locale negotiation:** if the requested value is not in the registered `locales` list, `locale.set()` tries to find the best match by language, script and region. If no match is found and `fallbackLocale` resolves to a registered locale, it falls back to that; otherwise the original value is kept. For example, if `en-US` is registered and the user’s browser reports `en-CA`, `locale.current` is set to `en-US`.
+**Locale negotiation:** if the requested value is not in the registered `locales` list, `locale.set()` tries to find the best match by language, script and region. If no match is found and `fallbackLocale` resolves to a registered locale, it falls back to that; otherwise the original value is kept. A value that is not a well-formed language tag is replaced with `fallbackLocale`, if there is one. For example, if `en-US` is registered and the user’s browser reports `en-CA`, `locale.current` is set to `en-US`.
 
 A locale written in another script is never substituted, so Simplified Chinese is not offered to a reader of Traditional Chinese, and vice versa. The script is inferred from the region when the tag doesn’t spell it out, so `zh-TW` asks for Traditional Chinese even though it doesn’t say `Hant`. A tag with neither a script nor a region, such as a bare `zh`, asks for the language in whichever script is available and therefore matches either.
 
@@ -393,7 +394,7 @@ date(new Date('2026-03-15'), { format: 'fr' }); // → 'mars 2026'
 date(new Date('2026-03-15'), { locale: 'en-US' }); // → '3/15/2026'
 ```
 
-The locale is resolved as: the `locale` passed to the call, then the selected preset’s `locale`, then the active locale.
+The locale is resolved as: the `locale` passed to the call, then the selected preset’s `locale`, then the active locale. One that is not a well-formed language tag is skipped rather than throwing.
 
 <!-- prettier-ignore-start -->
 > [!NOTE]
@@ -425,7 +426,7 @@ export const load = async () => {
 
 #### `waitLocale(localeCode?)`
 
-Executes the loader registered for `localeCode` (defaults to `locale.current`) and returns a `Promise<void>` that resolves when the messages are loaded. Repeated calls for the same locale return the same promise (deduplication). Safe to call even when no loader is registered — it resolves immediately. If the loader rejects, the cached promise is cleared so the next `waitLocale()` call will retry.
+Executes the loader registered for `localeCode` (defaults to `locale.current`) and returns a `Promise<void>` that resolves when the messages are loaded. Repeated calls for the same locale return the same promise (deduplication). Safe to call even when no loader is registered — it resolves immediately. If the loader throws or rejects, or returns something other than a message map, the cached promise is cleared so the next `waitLocale()` call will retry.
 
 ```js
 await waitLocale('fr'); // load French
@@ -439,6 +440,8 @@ await waitLocale(); // load the current locale
 #### `addMessages(localeCode, ...maps)`
 
 Registers one or more message maps for a locale. Values must be valid [MF2](https://messageformat.unicode.org/) message strings. Maps may be **flat** (dot-separated keys) or **nested** objects — both are normalised to dot-separated keys. Multiple maps are merged in order, matching svelte-i18n’s variadic signature.
+
+A message that fails to compile is skipped, with a `console.warn` naming the locale and key, so looking it up falls back like a missing key does. So are maps nested more than 20 levels deep. A locale code that is not a well-formed language tag throws a `RangeError`.
 
 ```js
 import { addMessages } from '@sveltia/i18n';
@@ -908,6 +911,14 @@ Draft functions, from `DraftFunctions`. These may still change as the MessageFor
 | `:time`     | Time-only formatting   | `{$t :time precision=second}` |
 | `:datetime` | Date + time formatting | `{$d :datetime}`              |
 | `:unit`     | Unit formatting        | `{$n :unit unit=meter}`       |
+
+---
+
+## Security
+
+- The output is plain text, never HTML. Values are not escaped, so don’t pass a formatted string to `{@html}` or `innerHTML` without sanitizing it.
+- A value can’t reorder the text around it: the bidirectional embedding and override controls (U+202A–U+202E) are removed from interpolated values, as is any isolate control (U+2066–U+2069) without a partner. Properly nested isolates are kept, so an already formatted message can be passed as a value, and so are right-to-left letters and the implicit marks (LRM, RLM and ALM).
+- Pass primitives as `values`. A message can read any own property of what is passed, including nested ones such as `{$user.token}`. Inherited members of `values` and of plain objects, such as `constructor`, are not readable, but those of arrays and class instances are.
 
 ---
 

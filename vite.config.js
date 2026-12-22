@@ -11,6 +11,8 @@ export default defineConfig({
       adapter: adapter(),
     }),
   ],
+  // Test against Svelte’s client runtime, where `$state` and `$effect` are reactive
+  resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
   test: {
     environment: 'happy-dom',
     include: ['src/**/*.{test,spec}.{js,ts}'],

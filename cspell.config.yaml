@@ -24,8 +24,10 @@ words:
   - CLDR
   - cooldown
   - dimanche
+  - domutils
   - GHSA
   - Ghsas
+  - htmlparser
   - Kohei
   - messageformat
   - oxlint
