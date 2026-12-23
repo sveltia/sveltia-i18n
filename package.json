@@ -69,8 +69,8 @@
   },
   "devDependencies": {
     "@sveltejs/adapter-auto": "^10.0.0",
-    "@sveltejs/kit": "^3.5.3",
-    "@sveltejs/package": "^3.0.3",
+    "@sveltejs/kit": "^3.6.0",
+    "@sveltejs/package": "^4.0.1",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@vitest/coverage-v8": "^5.1.2",
     "cspell": "^10.7.0",
