@@ -1,6 +1,6 @@
 import { MessageFormat } from 'messageformat';
 import { DefaultFunctions, DraftFunctions, getLocaleDir } from 'messageformat/functions';
-import { SvelteMap } from 'svelte/reactivity';
+import { untrack } from 'svelte';
 
 /**
  * A date/time format preset, extending `Intl.DateTimeFormatOptions` with a `locale` override that
@@ -81,24 +81,76 @@ import { SvelteMap } from 'svelte/reactivity';
 // --- State ---
 
 /**
+ * Writes held back per record while {@link batchWrites} runs.
+ * @type {WeakMap<object, { hold: () => void, release: () => void }>}
+ */
+const recordBatches = new WeakMap();
+
+/**
  * Create a reactive record in which every key, including `toString`, `constructor` or `__proto__`
  * (all of which can be a locale code or a message key), is an ordinary entry. It reads and writes
- * like a plain object, but holds its entries in a `SvelteMap`: a `$state` object has a prototype,
- * whose member names it can’t store as keys.
+ * like a plain object, but holds its entries in a `Map`: a `$state` object has a prototype, whose
+ * member names it can’t store as keys.
+ *
+ * Reactivity comes from one version counter per record rather than from a signal per entry, as a
+ * `SvelteMap` has. A signal created while an effect runs is added to a list Svelte searches on
+ * every later read and write in that effect, so registering a few thousand messages while an app
+ * starts, which happens in an effect, took seconds.
  * @returns {Record<string, any>} The record.
  */
 const createRecord = () => {
-  /** @type {SvelteMap<string | symbol, any>} */
-  const entries = new SvelteMap();
+  /** @type {Map<string | symbol, any>} */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const entries = new Map();
+  let version = $state(0);
+  let held = 0;
+  let changed = false;
 
-  return new Proxy(Object.create(null), {
+  /**
+   * Tell the readers that the entries changed, now or once the batch ends.
+   */
+  const touch = () => {
+    if (held) {
+      changed = true;
+    } else {
+      version += 1;
+    }
+  };
+
+  /**
+   * Make the caller depend on the entries.
+   * @returns {Map<string | symbol, any>} The entries.
+   */
+  const read = () => {
+    // eslint-disable-next-line no-unused-expressions
+    version;
+
+    return entries;
+  };
+
+  /**
+   * Write an entry.
+   * @param {string | symbol} key Key.
+   * @param {any} value Value.
+   * @returns {boolean} Success.
+   */
+  const write = (key, value) => {
+    if (!entries.has(key) || entries.get(key) !== value) {
+      entries.set(key, value);
+      touch();
+    }
+
+    return true;
+  };
+
+  const record = new Proxy(Object.create(null), {
     /**
      * Read an entry.
      * @param {object} _target Unused.
      * @param {string | symbol} key Key.
      * @returns {any} Value.
      */
-    get: (_target, key) => entries.get(key),
+    get: (_target, key) => read().get(key),
     /**
      * Write an entry.
      * @param {object} _target Unused.
@@ -106,7 +158,7 @@ const createRecord = () => {
      * @param {any} value Value.
      * @returns {boolean} Success.
      */
-    set: (_target, key, value) => !!entries.set(key, value),
+    set: (_target, key, value) => write(key, value),
     /**
      * Write an entry defined with `Object.defineProperty()`. Without this trap, the property would
      * land on the target, which `ownKeys` doesn’t list, making `Object.keys()` throw.
@@ -115,14 +167,14 @@ const createRecord = () => {
      * @param {PropertyDescriptor} descriptor Descriptor.
      * @returns {boolean} Success.
      */
-    defineProperty: (_target, key, { value }) => !!entries.set(key, value),
+    defineProperty: (_target, key, { value }) => write(key, value),
     /**
      * Check for an entry with the `in` operator.
      * @param {object} _target Unused.
      * @param {string | symbol} key Key.
      * @returns {boolean} Whether the entry exists.
      */
-    has: (_target, key) => entries.has(key),
+    has: (_target, key) => read().has(key),
     /**
      * Delete an entry.
      * @param {object} _target Unused.
@@ -130,7 +182,9 @@ const createRecord = () => {
      * @returns {boolean} Success.
      */
     deleteProperty: (_target, key) => {
-      entries.delete(key);
+      if (entries.delete(key)) {
+        touch();
+      }
 
       return true;
     },
@@ -138,7 +192,7 @@ const createRecord = () => {
      * List the keys.
      * @returns {(string | symbol)[]} Keys.
      */
-    ownKeys: () => [...entries.keys()],
+    ownKeys: () => [...read().keys()],
     /**
      * Describe an entry, for `Object.keys()`, `Object.hasOwn()`, etc.
      * @param {object} _target Unused.
@@ -146,10 +200,51 @@ const createRecord = () => {
      * @returns {PropertyDescriptor | undefined} Descriptor.
      */
     getOwnPropertyDescriptor: (_target, key) =>
-      entries.has(key)
+      read().has(key)
         ? { configurable: true, enumerable: true, writable: true, value: entries.get(key) }
         : undefined,
   });
+
+  recordBatches.set(record, {
+    /**
+     * Start holding back the change notifications.
+     */
+    hold: () => {
+      held += 1;
+    },
+    /**
+     * Stop holding them back, and send one if anything changed.
+     */
+    release: () => {
+      held -= 1;
+
+      if (!held && changed) {
+        changed = false;
+        version += 1;
+      }
+    },
+  });
+
+  return record;
+};
+
+/**
+ * Write many entries of a record, telling its readers once at the end.
+ * @param {Record<string, any>} record A record made with {@link createRecord}.
+ * @param {() => void} fn Function that writes the entries.
+ */
+const batchWrites = (record, fn) => {
+  const batch = /** @type {{ hold: () => void, release: () => void }} */ (
+    recordBatches.get(record)
+  );
+
+  batch.hold();
+
+  try {
+    fn();
+  } finally {
+    batch.release();
+  }
 };
 
 /** @type {string} */
@@ -196,6 +291,14 @@ let customFormats = {};
  * @type {Record<string, MessageFunction>}
  */
 let customFunctions = {};
+/** Incremented whenever {@link customFunctions} changes: compiled messages hold the functions. */
+let functionsVersion = 0;
+/**
+ * What each registered message was compiled from, to tell whether registering it again would
+ * change it.
+ * @type {WeakMap<object, { source: string, functionsVersion: number }>}
+ */
+const compiledMessages = new WeakMap();
 /**
  * Format overrides for the MF2 placeholders of the message currently being formatted. MF2
  * formatting is synchronous, so this is set for the duration of one {@link format} call and cleared
@@ -652,21 +755,41 @@ const addMessages = (localeCode, ...maps) => {
   }
 
   registerLocaleCode(localeCode);
-  dictionary[localeCode] ??= createRecord();
 
-  const messages = dictionary[localeCode];
   // Custom functions come last so they can replace a built-in of the same name. Resolved once per
   // call: `customFunctions` cannot change while the maps below are compiled.
   // eslint-disable-next-line no-use-before-define
   const functions = { ...MESSAGE_FUNCTIONS, ...customFunctions };
 
-  maps.forEach((map) => {
-    Object.entries(flattenMessages(map, localeCode)).forEach(([key, value]) => {
-      try {
-        messages[key] = new MessageFormat(localeCode, String(value), { functions });
-      } catch (error) {
-        warnSkippedMessage(localeCode, key, error);
-      }
+  // The dictionary is only written here, so an effect that registers messages doesn’t come to
+  // depend on it, which would make the effect run again for its own writes
+  untrack(() => {
+    dictionary[localeCode] ??= createRecord();
+
+    const messages = dictionary[localeCode];
+
+    batchWrites(messages, () => {
+      maps.forEach((map) => {
+        Object.entries(flattenMessages(map, localeCode)).forEach(([key, value]) => {
+          const source = String(value);
+          const compiled = compiledMessages.get(messages[key]);
+
+          // Registering the same message again changes nothing, so its readers aren’t told. An
+          // effect that both reads a message and registers messages would otherwise never settle.
+          if (compiled?.source === source && compiled.functionsVersion === functionsVersion) {
+            return;
+          }
+
+          try {
+            const message = new MessageFormat(localeCode, source, { functions });
+
+            compiledMessages.set(message, { source, functionsVersion });
+            messages[key] = message;
+          } catch (error) {
+            warnSkippedMessage(localeCode, key, error);
+          }
+        });
+      });
     });
   });
 
@@ -822,6 +945,7 @@ const registerMessageFunction = (name, fn) => {
   assertFunction('registerMessageFunction: fn', fn);
 
   customFunctions[name] = fn;
+  functionsVersion += 1;
 };
 
 /**
@@ -1383,6 +1507,7 @@ const _reset = () => {
   missingMessageHandler = undefined;
   customFormats = {};
   customFunctions = {};
+  functionsVersion += 1;
   messageFormats = undefined;
 };
 
