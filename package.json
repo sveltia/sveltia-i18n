@@ -33,13 +33,13 @@
   },
   "exports": {
     ".": {
-      "types": "./dist/index.svelte.d.ts",
-      "svelte": "./dist/index.svelte.js",
-      "default": "./dist/index.svelte.js"
+      "types": "./dist/types/index.svelte.d.ts",
+      "svelte": "./dist/src/index.svelte.js",
+      "default": "./dist/src/index.svelte.js"
     }
   },
-  "svelte": "./dist/index.svelte.js",
-  "types": "./dist/index.svelte.d.ts",
+  "svelte": "./dist/src/index.svelte.js",
+  "types": "./dist/types/index.svelte.d.ts",
   "files": [
     "dist",
     "!dist/**/*.test.*",
