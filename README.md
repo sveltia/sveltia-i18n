@@ -52,7 +52,7 @@ An internationalization (i18n) library for Svelte applications. Heavily inspired
   - [Date and time](#date-and-time)
   - [Built-in MF2 functions](#built-in-mf2-functions)
 - [Security](#security)
-- [Compatibility with svelte-i18n](#svelte-i18n-compatibility)
+- [Compatibility with svelte-i18n](#compatibility-with-svelte-i18n)
   - [Functions](#functions)
   - [Key differences](#key-differences)
 - [Examples](#examples)
@@ -182,7 +182,7 @@ import { locales } from '@sveltia/i18n';
 
 #### `dictionary`
 
-A reactive record of all registered messages, keyed by locale code then message key. Values are `Intl.MessageFormat` instances. Useful for advanced inspection; prefer `format`/`_` for normal use.
+A reactive record of all registered messages, keyed by locale code then message key. Values are `MessageFormat` instances from the `messageformat` package. Useful for advanced inspection; prefer `format`/`_` for normal use.
 
 ---
 
@@ -352,7 +352,7 @@ Configures the library. All options except `fallbackLocale` are optional.
 | --- | --- | --- |
 | `fallbackLocale` | `string` | Locale used when a key is missing from the current locale. |
 | `initialLocale` | `string` | Locale to activate immediately. |
-| `formats` | `{ number?, date?, time? }` | Custom named formats for `number()`, `date()`, and `time()`. The reserved `_default` key in each group defines the preset used when no `format` is given, and any preset may carry a `locale`. |
+| `formats` | `{ number?, date?, time?, datetime? }` | Custom named formats for `number()`, `date()` and `time()`. The `datetime` group only applies to the `:datetime` function in messages. The reserved `_default` key in each group defines the preset used when no `format` is given, and any preset may carry a `locale`. |
 | `handleMissingMessage` | `(key, locale, defaultValue) => string \| void` | Called when a key is not found. Return a string to replace the fallback, or `undefined` to continue with the default behaviour. |
 
 ```js
@@ -405,9 +405,9 @@ init({
   },
 });
 
-date(new Date('2026-03-15')); // → '2026-03-15'
-date(new Date('2026-03-15'), { format: 'fr' }); // → 'mars 2026'
-date(new Date('2026-03-15'), { locale: 'en-US' }); // → '3/15/2026'
+date(new Date('2026-03-15T12:00:00')); // → '2026-03-15'
+date(new Date('2026-03-15T12:00:00'), { format: 'fr' }); // → 'mars 2026'
+date(new Date('2026-03-15T12:00:00'), { locale: 'en-US' }); // → '3/15/2026'
 ```
 
 The locale is resolved as: the `locale` passed to the call, then the selected preset’s `locale`, then the active locale. One that is not a well-formed language tag is skipped rather than throwing.
@@ -455,9 +455,9 @@ await waitLocale(); // load the current locale
 
 #### `addMessages(localeCode, ...maps)`
 
-Registers one or more message maps for a locale. Values must be valid [MF2](https://messageformat.unicode.org/) message strings. Maps may be **flat** (dot-separated keys) or **nested** objects — both are normalised to dot-separated keys. Multiple maps are merged in order, matching svelte-i18n’s variadic signature.
+Registers one or more message maps for a locale. Values must be valid [MF2](https://messageformat.unicode.org/) message strings. Maps may be **flat** (dot-separated keys) or **nested** objects — both are normalized to dot-separated keys. Multiple maps are merged in order, matching svelte-i18n’s variadic signature.
 
-A message that fails to compile is skipped, with a `console.warn` naming the locale and key, so looking it up falls back like a missing key does. So are maps nested more than 20 levels deep. A locale code that is not a well-formed language tag throws a `RangeError`.
+A message that fails to compile is skipped, with a `console.warn` naming the locale and key, so looking it up falls back like a missing key does. Maps nested more than 20 levels deep are skipped in the same way. A locale code that is not a well-formed language tag throws a `RangeError`.
 
 ```js
 import { addMessages } from '@sveltia/i18n';
@@ -535,7 +535,7 @@ Formats a message by key. `_` and `t` are aliases for `format`.
 Supports two call signatures (matching svelte-i18n):
 
 - `format(id, options?)` — key as first argument
-- `format({ id, values?, locale?, default? })` — options object only
+- `format({ id, values?, locale?, default?, formats? })` — options object only
 
 | Option | Type | Description |
 | --- | --- | --- |
@@ -548,8 +548,9 @@ Lookup order:
 
 1. Active locale
 2. Best-matching registered locale for `fallbackLocale` (e.g. `'en-US'` negotiates to `'en'` if only `'en'` is registered, and vice versa)
-3. `default` option value
-4. The key string itself
+3. Return value of `handleMissingMessage`, if it’s defined and returns a string
+4. `default` option value
+5. The key string itself
 
 ```js
 import { _, t } from '@sveltia/i18n';
@@ -566,7 +567,7 @@ _('hello', { locale: 'fr', values: { name: 'Alice' } }); // → 'Bonjour, Alice!
 _({ id: 'hello', values: { name: 'Alice' } }); // → 'Hello, Alice!'
 
 // svelte-i18n-style alias
-t('hello'); // → 'Hello!'
+t('hello', { values: { name: 'Alice' } }); // → 'Hello, Alice!'
 ```
 
 ##### Overriding formats in a message
@@ -582,7 +583,7 @@ total: 'Total: {$n :number}'
 ```js
 _('registered', { values: { d } }); // → 'Registered on 3/15/2026'
 
-// A preset name, custom or built-in
+// A preset name, custom (`YMD` is defined with `init()`) or built-in
 _('registered', { values: { d }, formats: { date: 'YMD' } }); // → 'Registered on 2026-03-15'
 _('registered', { values: { d }, formats: { date: 'medium' } }); // → 'Registered on Mar 15, 2026'
 
@@ -613,7 +614,7 @@ Preset names resolve against the matching group in `init({ formats })` first, th
 
 #### `json(prefix, options?)`
 
-Returns a flat object of formatted strings for all message keys under the given prefix. Equivalent to svelte-i18n’s `$json()`. Useful for iterating over a group of related messages without knowing every key name.
+Returns a flat object of formatted strings for all message keys under the given prefix. Similar to svelte-i18n’s `$json()`, which returns the raw messages instead. Useful for iterating over a group of related messages without knowing every key name.
 
 ```js
 import { json } from '@sveltia/i18n';
@@ -657,9 +658,9 @@ Options accept any `Intl.DateTimeFormatOptions` plus:
 ```js
 import { date } from '@sveltia/i18n';
 
-date(new Date('2026-01-23')); // → '1/23/2026'
-date(new Date('2026-01-23'), { format: 'long' }); // → 'January 23, 2026'
-date(new Date('2026-01-23'), { locale: 'fr-FR', format: 'long' }); // → '23 janvier 2026'
+date(new Date('2026-01-23T12:00:00')); // → '1/23/2026'
+date(new Date('2026-01-23T12:00:00'), { format: 'long' }); // → 'January 23, 2026'
+date(new Date('2026-01-23T12:00:00'), { locale: 'fr-FR', format: 'long' }); // → '23 janvier 2026'
 ```
 
 ---
@@ -688,7 +689,7 @@ Options accept any `Intl.NumberFormatOptions` plus:
 | Option | Type | Description |
 | --- | --- | --- |
 | `locale` | `string` | Override the active locale for this call. |
-| `format` | `string` | A named format: `currency`, `percent`, `scientific`, `engineering`, `compactLong`, `compactShort`, or a custom name defined in `init({ formats })`. A custom preset may carry its own `locale`. |
+| `format` | `string` | A named format: `currency` (which also needs the `currency` option, e.g. `USD`), `percent`, `scientific`, `engineering`, `compactLong`, `compactShort`, or a custom name defined in `init({ formats })`. A custom preset may carry its own `locale`. |
 
 ```js
 import { number } from '@sveltia/i18n';
@@ -748,7 +749,7 @@ conflict: |
     *   {{이 폴더에 이름이 같은 파일 {$count}개가 이미 있습니다.}}
 ```
 
-Reach for a literal only when the category is unavailable. Where a category exists, prefer it: Polish and Russian `one` also covers 21, 31, 101 and so on, which a literal `1` would miss.
+Reach for a literal only when the category is unavailable. Where a category exists, prefer it: Russian and Ukrainian `one` also covers 21, 31, 101 and so on, which a literal `1` would miss.
 
 French treats 0 as singular. It also has a `many` form, which applies to round millions, where the noun takes `de`:
 
@@ -813,7 +814,7 @@ notifications: |
 
 <!-- cSpell:enable -->
 
-Some languages, such as Chinese and Japanese, do not have a plural form. The same word is used for all quantities, except for zero.
+Some languages, such as Chinese and Japanese, do not have plural forms, so the same wording works for every quantity. The `0` variant below is only there to make the message for zero read naturally.
 
 ```yaml
 # zh-CN.yaml
@@ -940,24 +941,24 @@ Draft functions, from `DraftFunctions`. These may still change as the MessageFor
 
 ## Compatibility with svelte-i18n
 
-Sveltia I18n is designed to be a modern alternative to [svelte-i18n](https://github.com/kaisermann/svelte-i18n). The table below summarises the mapping between the two APIs.
+Sveltia I18n is designed to be a modern alternative to [svelte-i18n](https://github.com/kaisermann/svelte-i18n). The table below summarizes the mapping between the two APIs.
 
 ### Functions
 
 | svelte-i18n | Sveltia I18n | Notes |
 | --- | --- | --- |
-| `$_()` / `$t()` / `$format()` | `_()` / `t()` / `format()` | Same two signatures: `(id, opts?)` and `({ id, values?, locale?, default? })`. Not a Svelte store; call directly. |
-| `$json()` | `json()` | Identical behaviour. |
-| `$date()` | `date()` | Identical signature and named formats (`short`, `medium`, `long`, `full`). |
-| `$time()` | `time()` | Identical signature and named formats. |
-| `$number()` | `number()` | Identical signature and named formats (`currency`, `percent`, `scientific`, `engineering`, `compactLong`, `compactShort`). |
+| `$_()` / `$t()` / `$format()` | `_()` / `t()` / `format()` | Same two signatures: `(id, options?)` and `({ id, values?, locale?, default? })`, plus the `formats` option. Not a Svelte store; call directly. |
+| `$json()` | `json()` | Returns a flat object of formatted strings instead of the raw, possibly nested, messages. |
+| `$date()` | `date()` | Same signature and named formats (`short`, `medium`, `long`, `full`), but the value must be a `Date`, not a timestamp. |
+| `$time()` | `time()` | Same as `date()`. |
+| `$number()` | `number()` | Same signature and named formats (`scientific`, `engineering`, `compactLong`, `compactShort`), plus `currency` and `percent`. |
 | `$locale` | `locale` / `locale.current` | Reactive object instead of a Svelte store. Use `locale.current` to read and `locale.set(value)` to write. |
 | `$isLoading` | `isLoading()` | Function instead of a store. |
 | N/A | `isRTL(locale?)` | Returns `true` when the given locale (or the current locale) is RTL. No svelte-i18n equivalent. |
 | N/A | `negotiateLocale(requested, available)` | Finds the best match in a list of locales. No svelte-i18n equivalent. |
 | `$locales` | `locales` | Reactive array instead of a store. |
 | `$dictionary` | `dictionary` | Reactive object instead of a store. |
-| `init()` | `init()` | Identical option names. `initialLocale` and `formats` are supported. |
+| `init()` | `init()` | Supports `fallbackLocale`, `initialLocale`, `formats` and `handleMissingMessage`. The handler takes `(key, locale, defaultValue)` instead of an object. |
 | `addMessages()` | `addMessages()` | Variadic (`...maps`) signature supported. |
 | `register()` | `register()` | Identical. |
 | `waitLocale()` | `waitLocale()` | Identical. |
