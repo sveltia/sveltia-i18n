@@ -1275,6 +1275,37 @@ const BUILT_IN_FORMATS = {
 };
 
 /**
+ * Options that tell `Intl.DateTimeFormat` what to show. When none of them is given, it shows the
+ * date, not the time; other options, such as `timeZone` and `hourCycle`, only affect how it’s
+ * shown.
+ */
+const DATE_TIME_FIELD_OPTIONS = /** @type {const} */ ([
+  'dateStyle',
+  'timeStyle',
+  'weekday',
+  'year',
+  'month',
+  'day',
+  'dayPeriod',
+  'hour',
+  'minute',
+  'second',
+  'fractionalSecondDigits',
+]);
+
+/**
+ * Complete the options of a time formatter with the built-in `short` format if they don’t say what
+ * to show, as when a preset only carries a locale.
+ * @param {string} kind One of `number`, `date`, `time` or `datetime`. Only `time` is affected.
+ * @param {Record<string, any>} options `Intl` formatter options.
+ * @returns {Record<string, any>} The options to use.
+ */
+const withTimeDefault = (kind, options) =>
+  kind === 'time' && DATE_TIME_FIELD_OPTIONS.every((key) => options[key] === undefined)
+    ? { ...options, ...BUILT_IN_TIME_FORMATS.short }
+    : options;
+
+/**
  * Look up a named preset for the given kind: a custom preset defined in `init({ formats })` first,
  * then a built-in one.
  * @param {string} kind One of `number`, `date`, `time` or `datetime`.
@@ -1392,7 +1423,10 @@ const wrapMessageFunction =
 
     return overrideMessageValue(
       mv,
-      new /** @type {any} */ (Formatter)(validPresetLocale ?? ctx.locales, rest),
+      new /** @type {any} */ (Formatter)(
+        validPresetLocale ?? ctx.locales,
+        withTimeDefault(kind, rest),
+      ),
       validPresetLocale,
     );
   };
@@ -1442,8 +1476,9 @@ const formatStandaloneValue = (Formatter, kind, value, options) => {
   // An invalid tag is skipped, as is an empty `_locale` (none set yet). With none left, `Intl` uses
   // the runtime default
   const localeCode = [loc, presetLocale, _locale].find(isValidLocale);
+  const formatterOptions = withTimeDefault(kind, { ...named, ...rest });
 
-  return new /** @type {any} */ (Formatter)(localeCode, { ...named, ...rest }).format(value);
+  return new /** @type {any} */ (Formatter)(localeCode, formatterOptions).format(value);
 };
 
 /**
@@ -1471,7 +1506,7 @@ const formatDateTimeValue = (kind, value, options = {}) => {
  */
 const date = (value, options = {}) => formatDateTimeValue('date', value, options);
 /**
- * Format a date value as a localized time string.
+ * Format a date value as a localized time string, in the `short` format by default.
  * @param {Date} value The date to format.
  * @param {DateFormatOptions} [options] Formatting options.
  * @returns {string} The formatted time string.

@@ -372,7 +372,7 @@ init({
 
 #### Default format options
 
-Use the reserved `_default` preset to define the options used when a `number()`, `date()` or `time()` call passes no `format` option, replacing the bare `Intl` defaults:
+Use the reserved `_default` preset to define the options used when a `number()`, `date()` or `time()` call passes no `format` option, replacing the bare `Intl` defaults, or the `short` format in the case of `time()`:
 
 ```js
 init({
@@ -668,7 +668,7 @@ date(new Date('2026-01-23'), { locale: 'fr-FR', format: 'long' }); // → '23 ja
 
 Formats a `Date` as a localized time string. Equivalent to svelte-i18n’s `$time()`.
 
-Options accept any `Intl.DateTimeFormatOptions` plus `locale` and `format` (same named formats as `date()` but from the `time` set: `short`, `medium`, `long`, `full`).
+Options accept any `Intl.DateTimeFormatOptions` plus `locale` and `format` (same named formats as `date()` but from the `time` set: `short`, `medium`, `long`, `full`). The `short` format is used by default.
 
 ```js
 import { time } from '@sveltia/i18n';

@@ -1687,6 +1687,43 @@ describe('format() with _default applied to MF2 placeholders', () => {
   });
 });
 
+describe('format() with a time preset that doesn’t say what to show', () => {
+  const values = { t: new Date('2026-03-15T14:05:00') };
+
+  beforeEach(() => {
+    addMessages('en-US', { at: 'At {$t :time}.' });
+    init({ fallbackLocale: 'en-US', initialLocale: 'en-US' });
+  });
+
+  it('uses the short format when _default only carries a locale', () => {
+    init({
+      fallbackLocale: 'en-US',
+      initialLocale: 'en-US',
+      formats: { time: { _default: { locale: 'de-DE' } } },
+    });
+
+    expect(format('at', { values })).toBe('At 14:05.');
+  });
+
+  it('uses the short format when an inline preset only carries a locale', () => {
+    expect(format('at', { values, formats: { time: { locale: 'de-DE' } } })).toBe('At 14:05.');
+  });
+
+  it('uses the short format when a preset only changes the clock', () => {
+    expect(format('at', { values, formats: { time: { hourCycle: 'h23' } } })).toBe('At 14:05.');
+  });
+
+  it('does not add the short format to a preset that says what to show', () => {
+    expect(format('at', { values, formats: { time: { locale: 'de-DE', hour: 'numeric' } } })).toBe(
+      'At 14 Uhr.',
+    );
+    // `timeStyle` can’t be combined with `hour` or `minute`
+    expect(format('at', { values, formats: { time: { timeStyle: 'medium' } } })).toBe(
+      'At 2:05:00 PM.',
+    );
+  });
+});
+
 describe('format() with per-call MF2 format overrides', () => {
   const testDate = new Date('2026-03-15T14:05:00Z');
 
@@ -1994,11 +2031,34 @@ describe('time() standalone formatter', () => {
     expect(result).toMatch(/14/);
   });
 
-  it('falls back to empty options for an unknown format name', () => {
-    // Neither customFormats nor BUILT_IN_TIME_FORMATS has 'unknown' — exercises `?? {}`
-    const result = time(testTime, { format: 'unknown' });
+  it('uses the short format by default', () => {
+    expect(time(testTime)).toBe('2:05 PM');
+    expect(time(testTime, { locale: 'de-DE' })).toBe('14:05');
+  });
 
-    expect(result).toMatch(/2026/);
+  it('uses the short format for an unknown format name', () => {
+    expect(time(testTime, { format: 'unknown' })).toBe('2:05 PM');
+  });
+
+  it('uses the short format when the options don’t say what to show', () => {
+    expect(time(testTime, { hourCycle: 'h23' })).toBe('14:05');
+    expect(time(testTime, { hour: undefined, timeZoneName: undefined })).toBe('2:05 PM');
+  });
+
+  it('uses the short format when _default only carries a locale', () => {
+    init({
+      fallbackLocale: 'en-US',
+      initialLocale: 'en-US',
+      formats: { time: { _default: { locale: 'de-DE' } } },
+    });
+
+    expect(time(testTime)).toBe('14:05');
+  });
+
+  it('does not add the short format to options that say what to show', () => {
+    expect(time(testTime, { hour: 'numeric' })).toBe('2 PM');
+    // `timeStyle` can’t be combined with `hour` or `minute`
+    expect(time(testTime, { timeStyle: 'medium' })).toBe('2:05:00 PM');
   });
 
   it('throws when value is not a Date', () => {
@@ -2013,7 +2073,7 @@ describe('time() standalone formatter', () => {
       formats: { time: { _default: { hour: 'numeric', minute: 'numeric', hourCycle: 'h23' } } },
     });
 
-    // 24-hour clock in en-US, which would otherwise render a bare date
+    // 24-hour clock in en-US, which would otherwise use a 12-hour clock
     expect(time(testTime)).toBe('14:05');
   });
 
