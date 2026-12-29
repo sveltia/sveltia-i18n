@@ -616,6 +616,9 @@ const parseLocaleTag = (tag) => {
  * 2. The region most likely for the language alone, which differs from the above only when the
  * request names a region that isn’t available, so `en-CA` picks `en-US` over `en-GB`.
  * 3. Registration order, so an app keeps a say where `Intl` has no opinion.
+ *
+ * Tags must be well-formed BCP 47, so underscore codes such as `zh_Hans` have to be converted to
+ * hyphens first.
  * @param {string} requested The requested locale tag.
  * @param {string[]} available List of available locale codes.
  * @returns {string} The best-matching available locale, or `requested` if no match is found.
@@ -1532,6 +1535,7 @@ export {
   json,
   locale,
   locales,
+  negotiateLocale,
   number,
   register,
   registerMessageFunction,

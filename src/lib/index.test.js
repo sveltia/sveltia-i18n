@@ -20,6 +20,7 @@ import {
   json,
   locale,
   locales,
+  negotiateLocale,
   number,
   register,
   registerMessageFunction,
@@ -1201,6 +1202,32 @@ describe('locale.set — auto-trigger registered loader', () => {
 
   it('returns a resolved promise when no loader is registered', async () => {
     await expect(locale.set('cs')).resolves.toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// negotiateLocale
+// ---------------------------------------------------------------------------
+
+describe('negotiateLocale', () => {
+  it('returns an exact match', () => {
+    expect(negotiateLocale('en-GB', ['en-US', 'en-GB'])).toBe('en-GB');
+  });
+
+  it('picks the most likely region for a bare language (en → en-US)', () => {
+    expect(negotiateLocale('en', ['en-CA', 'en-GB', 'en-US'])).toBe('en-US');
+  });
+
+  it('matches a locale in the requested script (zh-Hant → zh-TW)', () => {
+    expect(negotiateLocale('zh-Hant', ['zh-CN', 'zh-TW'])).toBe('zh-TW');
+  });
+
+  it('returns the requested value as is when nothing matches', () => {
+    expect(negotiateLocale('de', ['en-US', 'ja'])).toBe('de');
+  });
+
+  it('returns an underscore tag as is', () => {
+    expect(negotiateLocale('zh_Hans', ['zh-CN', 'zh-TW'])).toBe('zh_Hans');
   });
 });
 

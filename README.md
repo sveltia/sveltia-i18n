@@ -19,6 +19,7 @@ An internationalization (i18n) library for Svelte applications. Heavily inspired
   - [Locale](#locale)
     - [`locale`](#locale-1)
     - [`isRTL(locale?)`](#isrtllocale)
+    - [`negotiateLocale(requested, available)`](#negotiatelocalerequested-available)
     - [`getLocaleFromNavigator()`](#getlocalefromnavigator)
     - [`getLocaleFromHostname(pattern)`](#getlocalefromhostnamepattern)
     - [`getLocaleFromPathname(pattern)`](#getlocalefrompathnamepattern)
@@ -261,6 +262,21 @@ In a Svelte template:
   {_('content')}
 </div>
 ```
+
+#### `negotiateLocale(requested, available)`
+
+Returns the locale in the `available` list that best matches the `requested` language tag, using the same matching by language, script and region as [`locale`](#locale-1). It doesn’t read or change the current locale.
+
+When nothing matches, `requested` is returned as is, so check `available.includes(result)` before using the result. Underscore codes such as `zh_Hans` aren’t valid language tags, so convert them to hyphens (`zh-Hans`) first.
+
+```js
+import { negotiateLocale } from '@sveltia/i18n';
+negotiateLocale('en', ['en-CA', 'en-GB', 'en-US']); // → 'en-US'
+negotiateLocale('zh-Hant', ['zh-CN', 'zh-TW']); // → 'zh-TW'
+negotiateLocale('de', ['en-US', 'ja']); // → 'de'
+```
+
+---
 
 #### `getLocaleFromNavigator()`
 
@@ -938,6 +954,7 @@ Sveltia I18n is designed to be a modern alternative to [svelte-i18n](https://git
 | `$locale` | `locale` / `locale.current` | Reactive object instead of a Svelte store. Use `locale.current` to read and `locale.set(value)` to write. |
 | `$isLoading` | `isLoading()` | Function instead of a store. |
 | N/A | `isRTL(locale?)` | Returns `true` when the given locale (or the current locale) is RTL. No svelte-i18n equivalent. |
+| N/A | `negotiateLocale(requested, available)` | Finds the best match in a list of locales. No svelte-i18n equivalent. |
 | `$locales` | `locales` | Reactive array instead of a store. |
 | `$dictionary` | `dictionary` | Reactive object instead of a store. |
 | `init()` | `init()` | Identical option names. `initialLocale` and `formats` are supported. |
